@@ -29,6 +29,7 @@ from scipy.sparse.linalg import factorized
 
 from matrices import grid, laplacian
 from rdgui import run
+from schemes import make_schemes
 
 # =============================================================================
 # 1. Configuration, grid and choice of scheme
@@ -50,7 +51,9 @@ DIM    = 2                                # space dimension: 1 or 2
 N      = 400 if DIM == 1 else 128         # grid points per side
 LENGTH = 200.0 if DIM == 1 else 100.0     # domain [0, LENGTH]  (a square in 2D)
 BC     = "neumann"                        # "neumann", "periodic" or "dirichlet"
-SCHEME = "imex"                           # "euler", "imex" or "crank-nicolson" (section 4)
+SCHEME = "imex"                           # scheme at the start; the window switches it (panel "Method"):
+#   written in this file (section 4):  "euler", "imex", "crank-nicolson"
+#   from schemes.py:  "rk4", "etdrk4" and the adaptive "tr-bdf2", "bdf2", "ros2"
 
 h = LENGTH / N
 x = grid(DIM, N, LENGTH)        # coordinates: x in 1D, (X, Y) in 2D
@@ -82,6 +85,9 @@ params = dict(configs[CONFIG])          # a copy: the sliders change this dict
 # time step (required name "dt"): explicit Euler is stable only for
 # dt < h^2 / (2 * DIM * max(Du, Dv)); 0.005 is safe for all presets above (Dv <= 20)
 params["dt"] = 0.005 if SCHEME == "euler" else 0.05
+# the buttons 1-5 of the panel "Method" set dt (dt_max of an adaptive scheme) to one of these
+SPEED_LEVELS = [1e-3, 1e-1, 1e1, 1e3, 1e5]
+params["rtol"], params["atol"] = 1e-4, 1e-6     # tolerances of the adaptive schemes
 ranges = {"Dv": (0.0, 40.0), "beta": (-1.0, 1.5), "gamma": (0.0, 2.0), "pacemaker": (0.0, 1.0)}
 
 # =============================================================================
@@ -228,6 +234,14 @@ schemes = {
     "imex":           (build_imex,  step_imex),
     "crank-nicolson": (build_cn,    step_cn),
 }
+# more schemes from schemes.py: RK4, ETDRK4 and the adaptive TR-BDF2, BDF2, ROS2.
+# diffusion(p) tells schemes.py the diffusion coefficient of every component.  A scheme
+# written in this file is used in place of the one with the same name in schemes.py.
+def diffusion(p):
+    return [p["Du"], p["Dv"]]
+
+for name, pair in make_schemes(reaction, L, diffusion, bc=BC, N=N, dim=DIM, h=h).items():
+    schemes.setdefault(name, pair)
 build, step = schemes[SCHEME]
 
 run(
@@ -242,7 +256,10 @@ run(
     names=["u", "v"],
     dim=DIM,
     length=LENGTH,
-    title=f"FitzHugh-Nagumo ({SCHEME}, {DIM}D)",
+    title=f"FitzHugh-Nagumo ({DIM}D)",
     brush={"size": 3.0, "strength": 2.0},
     steps_per_frame=100 if SCHEME == "euler" else 10,   # Euler needs many small steps
+    methods=schemes,          # all schemes: panel "Method" of the window
+    method=SCHEME,            # the scheme to start with
+    speed_levels=SPEED_LEVELS,
 )

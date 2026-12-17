@@ -155,15 +155,17 @@ Every model file starts with the same three switches:
 ```python
 CONFIG = "spots"    # which example (list of choices in the comment below it)
 DIM    = 2          # space dimension: 1 or 2
-SCHEME = "imex"     # "euler", "imex" or "crank-nicolson"
+SCHEME = "imex"     # time-stepping scheme at the start (see below)
 ```
 
 Change them, save, and run the file again. `CONFIG` is only the starting preset: in the
-window every preset can also be chosen from the menu **Presets**. All files contain the
-same three schemes
-(explicit Euler, IMEX, Crank-Nicolson). With `SCHEME = "euler"` the time step `dt` is
-set small enough for explicit Euler automatically; move the `dt` or diffusion sliders
-up and you can watch it become unstable.
+window every preset can also be chosen from the menu **Presets**. In the same way `SCHEME`
+is only the starting scheme: the panel **Method** of the window switches it at any time.
+Every file writes out three schemes itself (explicit Euler, IMEX, Crank-Nicolson, section 4)
+and takes five more from `schemes.py` (RK4, ETDRK4 and the adaptive TR-BDF2, BDF2, ROS2; see
+the last section). With `SCHEME = "euler"` the time step `dt` is set small enough for explicit
+Euler automatically; press a higher speed button or move the diffusion sliders up and you can
+watch it become unstable.
 
 | File | Model | Presets (`CONFIG` choices) |
 |---|---|---|
@@ -181,8 +183,10 @@ up and you can watch it become unstable.
 3. Reaction terms  reaction(U, p)
 4. Schemes         build_xxx(p)  and  step_xxx(U, p, M)  for xxx = euler, imex, cn
 5. Initial cond.   initial(p, config)
-6. Window          run(step=..., build=..., initial=..., params=..., configs=configs, config=CONFIG,
-                       reaction=reaction, names=[...], dim=DIM, length=LENGTH)
+6. Window          schemes = {...} + make_schemes(...) from schemes.py;
+                   run(step=..., build=..., initial=..., params=..., configs=configs, config=CONFIG,
+                       reaction=reaction, names=[...], dim=DIM, length=LENGTH,
+                       methods=schemes, method=SCHEME, speed_levels=SPEED_LEVELS)
 ```
 
 * **State `U`**: a NumPy array of shape `(number of components, N**DIM)`.
@@ -232,7 +236,8 @@ and add `K=0.1` to the dicts in `configs` (it gets a slider automatically). The 
 plane (menu *View*) shows the new nullclines at once.
 
 **Try a new scheme** -- write a new pair `build_xxx(p)` / `step_xxx(U, p, M)` next to the
-three in any model file, add it to the `schemes` dict and set `SCHEME = "xxx"`.
+three in any model file, add it to the `schemes` dict and set `SCHEME = "xxx"` (it also
+appears in the panel **Method**, next to the other schemes).
 For example a semi-implicit scheme with the linear part `-u` treated implicitly:
 
 ```python
@@ -309,3 +314,46 @@ matplotlib windows from inside `step` or `build`; `print` is fine.)
 
 `run(...)` returns the final state when the window is closed:
 `U_final = run(...)`.
+
+## More schemes and an adaptive time step (`schemes.py`)
+
+`schemes.py` contains eight time-stepping schemes for any model of the form
+`U_t = D L U + reaction(U)`, each written out step by step:
+
+| scheme | time step | order |
+|---|---|---|
+| `euler`, `imex`, `crank-nicolson` | fixed `dt` | 1 |
+| `rk4`, `etdrk4` (diffusion solved exactly with a fast transform) | fixed `dt` | 4 |
+| `tr-bdf2` (fully implicit, Newton), `bdf2` (variable step), `ros2` (Rosenbrock) | adaptive, at most `dt_max` | 2 |
+
+Every model file and the notebook **`FHN_methods.ipynb`** use all of them (section 6 of a
+model file):
+
+```python
+from schemes import make_schemes
+
+def diffusion(p):                                    # diffusion coefficient of every component
+    return [p["Du"], p["Dv"]]
+
+for name, pair in make_schemes(reaction, L, diffusion, bc=BC, N=N, dim=DIM, h=h).items():
+    schemes.setdefault(name, pair)                   # the file's own euler / imex / crank-nicolson stay
+params["rtol"], params["atol"] = 1e-4, 1e-6          # tolerances of the adaptive schemes
+run(step=step, build=build, ..., methods=schemes, method=SCHEME,
+    speed_levels=[1e-3, 1e-1, 1e1, 1e3, 1e5])
+```
+
+A new model needs only its own `diffusion(p)`: e.g. `three_species.py` returns
+`[p["D"], p["D"], p["D"]]`.
+
+With `methods=...` the window gets a panel **Method**: the scheme (it can be changed while the
+simulation runs; the state is kept), the speed buttons **1, 2, 3, ...** from `speed_levels` (they set
+`dt`, or `dt_max` of an adaptive scheme), `rtol`, `atol`, and the last step size with the number of
+rejected steps and Newton iterations; `dt`, `rtol` and `atol` then have no slider in
+*Parameters*. A tab **Time step** shows `dt(t)`. Without `methods=...` the window is as before.
+
+An adaptive `step(U, p, M)` returns `(U_new, info)` with `info["dt"]` = the step actually taken; the
+window adds it to `t`. Large steps are allowed: a scheme with an explicit part may blow up (the window
+stops and restores the last good state), an adaptive scheme takes smaller steps instead.
+
+Tests: `python tests/test_schemes.py` (orders of convergence, adaptivity, all presets) and
+`python tests/test_simulator.py`.

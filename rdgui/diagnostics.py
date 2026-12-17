@@ -75,6 +75,54 @@ class TimeSeriesTab(QtWidgets.QWidget):
 
 
 # =============================================================================
+# Size of the time step (panel "Method"; most useful for the adaptive schemes)
+# =============================================================================
+class StepSizeTab(QtWidgets.QWidget):
+    CAPACITY = 4000
+
+    def __init__(self):
+        super().__init__()
+        self.plot = pg.PlotWidget()
+        self.plot.setLabel("bottom", "t")
+        self.plot.setLabel("left", "dt")
+        self.plot.setLogMode(x=False, y=True)
+        plain_axes(self.plot.getPlotItem())
+        self.curve = self.plot.plot(pen=pg.mkPen("k", width=1.5), symbol="o", symbolSize=3,
+                                    symbolPen=None, symbolBrush="k")
+        self.plot.getPlotItem().setDownsampling(auto=True, mode="peak")
+        self.plot.getPlotItem().setClipToView(True)
+        hint = QtWidgets.QLabel("Size of the last time step in every frame (log scale).  An adaptive scheme "
+                                "takes small steps where the solution changes fast and large steps "
+                                "where it is smooth, never larger than dt_max.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #666;")
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.addWidget(hint)
+        lay.addWidget(self.plot)
+        self.clear()
+
+    def clear(self):
+        self.t = np.empty(self.CAPACITY)
+        self.dt = np.empty(self.CAPACITY)
+        self.count = 0
+        self.redraw()
+
+    def record(self, t, dt):
+        if self.count == self.CAPACITY:       # full: keep every second sample
+            half = self.CAPACITY // 2
+            self.t[:half] = self.t[0:self.CAPACITY:2]
+            self.dt[:half] = self.dt[0:self.CAPACITY:2]
+            self.count = half
+        self.t[self.count] = t
+        self.dt[self.count] = dt
+        self.count += 1
+
+    def redraw(self):
+        self.curve.setData(self.t[:self.count], self.dt[:self.count])
+
+
+# =============================================================================
 # Kymograph: space-time picture (1D: the whole field, 2D: the middle row)
 # =============================================================================
 class KymographTab(QtWidgets.QWidget):

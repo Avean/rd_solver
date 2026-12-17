@@ -12,7 +12,7 @@ from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 from scipy.interpolate import PchipInterpolator
 
 from .widgets import PaintViewBox, ParamRow, RangeTracker, component_color, plain_axes
-from .diagnostics import TimeSeriesTab, KymographTab, MatrixTab
+from .diagnostics import TimeSeriesTab, KymographTab, MatrixTab, StepSizeTab
 from .simulator import Simulator
 from .model_tools import ReactionProbe
 from .initial import InitialConditionDialog, make_initial, default_spec
@@ -22,13 +22,14 @@ pg.setConfigOptions(imageAxisOrder="row-major", background="w", foreground="k", 
 
 COLORMAPS = ["viridis", "inferno", "magma", "plasma", "cividis", "turbo", "CET-D1", "CET-L1"]
 FRAME_GAP_MS = 10         # pause between two frames, in which the window handles mouse and buttons
+DEFAULT_RTOL, DEFAULT_ATOL = 1e-4, 1e-6     # tolerances of adaptive schemes (as in schemes.py)
 
 _open_windows = []        # keep references so that windows are not garbage collected
 
 
 def run(step, initial, params, build=None, *, names=None, dim=1, length=1.0, ranges=None,
         title="Reaction-diffusion", brush=None, steps_per_frame=10,
-        configs=None, config=None, reaction=None):
+        configs=None, config=None, reaction=None, methods=None, method=None, speed_levels=None):
     """Open the interactive window and run the simulation.
 
     step(U, p, M)  -> new state.  U is an array of shape (n_components, N**dim).
@@ -47,6 +48,13 @@ def run(step, initial, params, build=None, *, names=None, dim=1, length=1.0, ran
                       they appear in the menu "Presets".
     reaction       -> optional reaction(U, p); needed for the phase plane and for
                       steady states in the menu "Initial condition".
+    methods        -> optional {name: (build, step)} of several time-stepping schemes
+                      (e.g. schemes.make_schemes(...)); the window gets a panel "Method"
+                      to switch between them while running.  step may return
+                      (U_new, info) with info["dt"] = the step actually taken.
+    method         -> the scheme to start with (default: the one whose step is `step`).
+    speed_levels   -> optional list of values of dt (dt_max of an adaptive scheme)
+                      for the buttons 1, 2, 3, ... of the panel "Method".
 
     Returns the state when the window is closed.
     """
@@ -54,7 +62,8 @@ def run(step, initial, params, build=None, *, names=None, dim=1, length=1.0, ran
         raise ValueError("params must contain the time step 'dt'")
     app = pg.mkQApp(title)
     win = SimulationWindow(step, initial, params, build, names, dim, length, ranges or {},
-                           title, brush or {}, steps_per_frame, configs, config, reaction)
+                           title, brush or {}, steps_per_frame, configs, config, reaction,
+                           methods=methods, method=method, speed_levels=speed_levels)
     win.show()
     _open_windows.append(win)
     pg.exec()
@@ -67,9 +76,26 @@ class SimulationWindow(QtWidgets.QMainWindow):
     # set-up
     # -------------------------------------------------------------------------
     def __init__(self, step, initial, params, build, names, dim, length, ranges, title,
-                 brush, steps_per_frame, configs=None, config=None, reaction=None):
+                 brush, steps_per_frame, configs=None, config=None, reaction=None,
+                 methods=None, method=None, speed_levels=None):
         super().__init__()
         self.step_fn, self.initial_fn, self.build_fn = step, initial, build
+        # several schemes to choose from (panel "Method"), see run()
+        self.methods = dict(methods) if methods else {}
+        self.method = None
+        if self.methods:
+            if method is None:
+                method = next((nm for nm, (b, s) in self.methods.items() if s is step),
+                              next(iter(self.methods)))
+            if method not in self.methods:
+                raise ValueError(f"method {method!r} is not one of {list(self.methods)}")
+            self.method = method
+            self.build_fn, self.step_fn = self.methods[method]
+            params.setdefault("rtol", DEFAULT_RTOL)
+            params.setdefault("atol", DEFAULT_ATOL)
+        self.speed_levels = [float(v) for v in speed_levels] if speed_levels else []
+        # these are set in the panel "Method", not with sliders
+        self.hidden_params = {"dt", "rtol", "atol"} if self.methods else set()
         self.configs = dict(configs) if configs else {}
         self.config = config if config is not None else next(iter(self.configs), None)
         self.reaction = reaction
@@ -187,6 +213,8 @@ class SimulationWindow(QtWidgets.QMainWindow):
         panel = QtWidgets.QWidget()
         pl = QtWidgets.QVBoxLayout(panel)
         pl.addWidget(self._simulation_box())
+        if self.methods:
+            pl.addWidget(self._method_box())
         pl.addWidget(self._brush_box())
         pl.addWidget(self._parameter_box(ranges))
         pl.addWidget(self._display_box())
@@ -209,6 +237,10 @@ class SimulationWindow(QtWidgets.QMainWindow):
         self.tabs.addTab(self.series, "Time series")
         self.tabs.addTab(self.kymo, "Kymograph")
         self.tabs.addTab(self.matrices, "Matrices")
+        self.steps_tab = None
+        if self.methods:
+            self.steps_tab = StepSizeTab()
+            self.tabs.addTab(self.steps_tab, "Time step")
         self.tabs.currentChanged.connect(lambda i: self._render_diagnostics())
         right.addWidget(self.tabs)
         right.setSizes([600, 280])
@@ -363,6 +395,126 @@ class SimulationWindow(QtWidgets.QMainWindow):
         lay.addWidget(self.info, 2, 0, 1, 3)
         return box
 
+    # --- panel "Method": scheme, speed buttons (dt or dt_max), tolerances ---------
+    def _is_adaptive(self, name=None):
+        name = self.method if name is None else name
+        return bool(getattr(self.methods[name][1], "adaptive", False)) if name in self.methods else False
+
+    def _method_box(self):
+        box = QtWidgets.QGroupBox("Method (time stepping)")
+        lay = QtWidgets.QGridLayout(box)
+        n_cols = max(len(self.speed_levels), 1)
+
+        self.method_combo = QtWidgets.QComboBox()
+        for name in self.methods:
+            self.method_combo.addItem(name + ("   (adaptive dt)" if self._is_adaptive(name) else ""), name)
+        self.method_combo.setCurrentIndex(list(self.methods).index(self.method))
+        self.method_combo.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)   # keep the space bar for Run
+        self.method_combo.setToolTip("Switch the scheme at any time; the state is kept.\n"
+                                     "Fixed-step schemes use dt; adaptive schemes choose dt themselves,\n"
+                                     "never larger than dt_max, from an estimate of the local error.")
+        self.method_combo.currentIndexChanged.connect(self._method_chosen)
+        lay.addWidget(QtWidgets.QLabel("Scheme"), 0, 0)
+        lay.addWidget(self.method_combo, 0, 1, 1, n_cols)
+
+        self.speed_group = QtWidgets.QButtonGroup(self)
+        self.speed_buttons = []
+        if self.speed_levels:
+            lay.addWidget(QtWidgets.QLabel("Speed"), 1, 0)
+            for i, value in enumerate(self.speed_levels):
+                b = QtWidgets.QPushButton(str(i + 1))
+                b.setCheckable(True)
+                b.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+                b.setMinimumWidth(28)
+                self.speed_group.addButton(b, i)
+                self.speed_buttons.append(b)
+                lay.addWidget(b, 1, 1 + i)
+                b.clicked.connect(lambda checked=False, k=i: self._speed_clicked(k))
+
+        self.dt_label = QtWidgets.QLabel("dt")
+        self.dt_spin = pg.SpinBox(value=float(self.params["dt"]), dec=True, step=1, decimals=4,
+                                  bounds=(1e-12, None), minStep=1e-12, compactHeight=False)
+        self.dt_spin.sigValueChanged.connect(lambda *a: self._set_dt(float(self.dt_spin.value())))
+        lay.addWidget(self.dt_label, 2, 0)
+        lay.addWidget(self.dt_spin, 2, 1, 1, n_cols)
+
+        self.tol_spins = {}
+        for row, name, tip in ((3, "rtol", "relative tolerance of the adaptive schemes"),
+                               (4, "atol", "absolute tolerance of the adaptive schemes")):
+            spin = pg.SpinBox(value=float(self.params[name]), dec=True, step=1, decimals=3,
+                              bounds=(1e-14, 1.0), minStep=1e-14, compactHeight=False)
+            spin.setToolTip(f"{name}: {tip}.  The local error of every step is kept below\n"
+                            "about  atol + rtol * |U|  at every grid point.")
+            spin.sigValueChanged.connect(lambda *a, nm=name: self._set_tolerance(nm))
+            label = QtWidgets.QLabel(name)
+            lay.addWidget(label, row, 0)
+            lay.addWidget(spin, row, 1, 1, n_cols)
+            self.tol_spins[name] = (label, spin)
+
+        self.method_status = QtWidgets.QLabel()
+        self.method_status.setStyleSheet("font-family: monospace;")
+        self.method_status.setWordWrap(True)
+        lay.addWidget(self.method_status, 5, 0, 1, n_cols + 1)
+        self._sync_method_widgets()
+        return box
+
+    def _sync_method_widgets(self):
+        adaptive = self._is_adaptive()
+        what = "dt_max" if adaptive else "dt"
+        self.dt_label.setText(what)
+        self.dt_spin.setToolTip("largest allowed time step of the adaptive scheme" if adaptive
+                                else "the time step of the scheme")
+        for label, spin in self.tol_spins.values():
+            label.setEnabled(adaptive)
+            spin.setEnabled(adaptive)
+        dt = float(self.params["dt"])
+        self.speed_group.setExclusive(False)
+        for i, (b, value) in enumerate(zip(self.speed_buttons, self.speed_levels)):
+            b.setToolTip(f"{what} = {value:g}")
+            b.setChecked(abs(value - dt) <= 1e-12 * max(abs(value), abs(dt)))
+        self.speed_group.setExclusive(True)
+
+    def _speed_clicked(self, k):
+        self.dt_spin.setValue(self.speed_levels[k])          # calls _set_dt
+        self._sync_method_widgets()
+
+    def _set_dt(self, value):
+        adaptive = self._is_adaptive()
+        # an adaptive scheme reads dt_max in step(); a fixed-step scheme needs build(p) again
+        self.sim.set_param("dt", value, rebuild=not adaptive)
+        if not adaptive and not self.running:
+            self.sim.request_build()
+        self._sync_method_widgets()
+        self.show_message(f"{'dt_max' if adaptive else 'dt'} = {value:.6g}")
+
+    def _set_tolerance(self, name):
+        value = float(self.tol_spins[name][1].value())
+        self.sim.set_param(name, value, rebuild=False)
+        self.show_message(f"{name} = {value:.3g}")
+
+    def _method_chosen(self, index):
+        name = self.method_combo.itemData(index)
+        if name not in self.methods or name == self.method:
+            return
+        self.method = name
+        self.build_fn, self.step_fn = self.methods[name]
+        self.sim.set_scheme(self.step_fn, self.build_fn)
+        self._sync_method_widgets()
+        self.show_message(f"Scheme: {name}" + (" (adaptive time step, dt_max = "
+                                               f"{float(self.params['dt']):.4g})" if self._is_adaptive()
+                                               else f" (fixed time step dt = {float(self.params['dt']):.4g})"))
+        self._render_diagnostics()
+
+    def _method_status_text(self):
+        s = self.sim.stats()
+        if not self._is_adaptive():
+            return f"fixed step: dt = {float(self.params['dt']):.4g}"
+        last = f"{s['dt']:.3g}" if s["dt"] is not None else "-"
+        text = f"last dt = {last}   rejected: {s['rejected']}"
+        if s["newton"] and s["accepted"]:
+            text += f"   Newton it./step: {s['newton'] / s['accepted']:.1f}"
+        return text
+
     def _brush_box(self):
         box = QtWidgets.QGroupBox("Brush (mouse perturbations)")
         lay = QtWidgets.QFormLayout(box)
@@ -416,6 +568,8 @@ class SimulationWindow(QtWidgets.QMainWindow):
         for i, (name, value) in enumerate(self.params.items()):
             if isinstance(value, bool) or not isinstance(value, (int, float, np.floating, np.integer)):
                 continue                            # only numbers get sliders
+            if name in self.hidden_params:
+                continue                            # dt, rtol, atol: panel "Method"
             row = ParamRow(name, value, ranges.get(name))
             row.changed.connect(self._param_changed)
             lay.addWidget(row.label, i, 0)
@@ -648,6 +802,8 @@ class SimulationWindow(QtWidgets.QMainWindow):
     def _clear_history(self):
         self.series.clear()
         self.kymo.clear()
+        if self.steps_tab is not None:
+            self.steps_tab.clear()
         self.levels.reset()
         self.y_ranges.clear()
         self.dirty = True
@@ -682,6 +838,10 @@ class SimulationWindow(QtWidgets.QMainWindow):
             U, t, _, _ = self.sim.snapshot()
             self.series.record(t, U)
             self.kymo.record(t, U)
+            if self.steps_tab is not None:
+                dt = self.sim.stats()["dt"]
+                if dt:
+                    self.steps_tab.record(t, dt)
             now = time.perf_counter()
             if self.running and self.last_batch_time is not None and now > self.last_batch_time:
                 rate = result[1] / (now - self.last_batch_time)
@@ -691,7 +851,8 @@ class SimulationWindow(QtWidgets.QMainWindow):
             _, bad, t0, t1 = result
             self._error(f"The solution blew up (NaN or inf in {', '.join(self.names[c] for c in bad)}) "
                         f"between t = {t0:.6g} and t = {t1:.6g}. The state was restored to t = {t0:.6g}. "
-                        "The scheme may be unstable: try a smaller dt.")
+                        "The scheme may be unstable: try a smaller dt"
+                        + (" (a lower speed button) or an implicit / adaptive scheme." if self.methods else "."))
         elif kind == "error":
             self._error(result[1])
 
@@ -847,6 +1008,8 @@ class SimulationWindow(QtWidgets.QMainWindow):
         self._last_diagnostics = now
         speed = f"   {self.speed:,.0f} steps/s" if self.running else ""
         self.info.setText(f"t = {self.t:.6g}   (step {self.nsteps}){speed}")
+        if self.methods:
+            self.method_status.setText(self._method_status_text())
         self._sync_range_fields()
         self._refresh_phase()
         w = self.tabs.currentWidget()
@@ -854,6 +1017,8 @@ class SimulationWindow(QtWidgets.QMainWindow):
             self.series.redraw()
         elif w is self.kymo:
             self.kymo.redraw()
+        elif w is not None and w is self.steps_tab:
+            self.steps_tab.redraw()
 
     def _smooth_changed(self, on):
         hint = QtGui.QPainter.RenderHint.SmoothPixmapTransform

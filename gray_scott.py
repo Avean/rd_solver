@@ -21,6 +21,7 @@ from scipy.sparse.linalg import factorized
 
 from matrices import grid, laplacian
 from rdgui import run
+from schemes import make_schemes
 
 # =============================================================================
 # 1. Configuration, grid and choice of scheme
@@ -38,7 +39,9 @@ DIM    = 2                                # space dimension: 1 or 2
 N      = 128 if DIM == 2 else 256         # grid points per side
 LENGTH = float(N)                         # domain [0, LENGTH], so that h = 1
 BC     = "periodic"                       # "neumann", "periodic" or "dirichlet"
-SCHEME = "euler"                          # "euler", "imex" or "crank-nicolson" (section 4)
+SCHEME = "euler"                          # scheme at the start; the window switches it (panel "Method"):
+#   written in this file (section 4):  "euler", "imex", "crank-nicolson"
+#   from schemes.py:  "rk4", "etdrk4" and the adaptive "tr-bdf2", "bdf2", "ros2"
 
 h = LENGTH / N
 x = grid(DIM, N, LENGTH)        # coordinates: x in 1D, (X, Y) in 2D
@@ -60,7 +63,10 @@ params = dict(configs[CONFIG])          # a copy: the sliders change this dict
 # time step (required name "dt"): explicit Euler is stable for dt < h^2 / (2 * DIM * Du)
 # ~ 1.2 in 2D, so dt = 1 works for all three schemes; the implicit ones allow larger dt
 params["dt"] = 1.0
-ranges = {"F": (0.0, 0.08), "k": (0.03, 0.08), "dt": (0.1, 1.5)}
+# the buttons 1-5 of the panel "Method" set dt (dt_max of an adaptive scheme) to one of these
+SPEED_LEVELS = [1e-3, 1e-1, 1e1, 1e3, 1e5]
+params["rtol"], params["atol"] = 1e-4, 1e-6     # tolerances of the adaptive schemes
+ranges = {"F": (0.0, 0.08), "k": (0.03, 0.08)}
 
 # =============================================================================
 # 3. Reaction terms
@@ -160,6 +166,14 @@ schemes = {
     "imex":           (build_imex,  step_imex),
     "crank-nicolson": (build_cn,    step_cn),
 }
+# more schemes from schemes.py: RK4, ETDRK4 and the adaptive TR-BDF2, BDF2, ROS2.
+# diffusion(p) tells schemes.py the diffusion coefficient of every component.  A scheme
+# written in this file is used in place of the one with the same name in schemes.py.
+def diffusion(p):
+    return [p["Du"], p["Dv"]]
+
+for name, pair in make_schemes(reaction, L, diffusion, bc=BC, N=N, dim=DIM, h=h).items():
+    schemes.setdefault(name, pair)
 build, step = schemes[SCHEME]
 
 run(
@@ -174,7 +188,10 @@ run(
     names=["u", "v"],
     dim=DIM,
     length=LENGTH,
-    title=f"Gray-Scott ({SCHEME}, {DIM}D)",
+    title=f"Gray-Scott ({DIM}D)",
     brush={"size": 4.0, "strength": 0.5},   # optional starting brush settings
     steps_per_frame=20,
+    methods=schemes,          # all schemes: panel "Method" of the window
+    method=SCHEME,            # the scheme to start with
+    speed_levels=SPEED_LEVELS,
 )
